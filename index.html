@@ -1,0 +1,1280 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Tiger Lily Bloom Live</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #0b0a0d; overflow: hidden;
+               font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  #stage { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+           height: min(100vh, 177.7778vw); height: min(100dvh, 177.7778vw);   /* dvh = ignores mobile browser bars */
+           aspect-ratio: 9 / 16; background: #120f14;
+           --sw: min(56.25vh, 100vw); /* stage width; script keeps it exact. Everything in the screens scales from it */ }
+  #stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #hud { pointer-events: none; }
+
+  /* ---- welcome screen (fades out when the button is pressed) ---- */
+  #intro { position: absolute; inset: 0; z-index: 5; display: grid; place-items: center;
+           padding: calc(var(--sw) * .08); box-sizing: border-box; text-align: center;
+           background: rgba(11, 10, 13, .66); -webkit-backdrop-filter: blur(5px); backdrop-filter: blur(5px);
+           opacity: 1; transition: opacity 1s ease; }
+  #intro.leaving { opacity: 0; pointer-events: none; }
+  #intro.gone { display: none; }
+  #intro-inner { display: flex; flex-direction: column; align-items: center; gap: calc(var(--sw) * .09); max-width: 100%; }
+  #hello { margin: 0; font: 400 calc(var(--sw) * .058)/1.5 "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+           letter-spacing: .14em; color: rgb(235, 225, 215); }
+  #hello .w { display: inline-block; white-space: nowrap; }
+  #hello .c { opacity: 0; animation: letterIn .55s ease forwards; }
+  @keyframes letterIn { to { opacity: 1; } }
+  #go { appearance: none; cursor: pointer; border-radius: 999px;
+        font: 400 max(14px, calc(var(--sw) * .036))/1 "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+        padding: .85em 2.3em; touch-action: manipulation; -webkit-tap-highlight-color: transparent; letter-spacing: .08em;
+        color: rgb(240, 195, 165); background: rgba(240, 195, 165, .08);
+        border: 1px solid rgba(240, 195, 165, .7);
+        opacity: 0; animation: letterIn .8s ease forwards; transition: background .2s, color .2s, transform .2s; }
+  @media (hover: hover) { #go:hover { background: rgb(240, 195, 165); color: #1a1218; transform: translateY(-1px); } }
+  #go:active { background: rgb(240, 195, 165); color: #1a1218; }
+  #go:focus-visible { outline: 2px solid #f0c3a5; outline-offset: 4px; }
+  #go:disabled { cursor: default; }
+  #err { position: fixed; inset: 0; display: none; place-items: center; padding: 24px; text-align: center;
+         color: #eadfd7; background: #0b0a0d; font-size: 15px; line-height: 1.5; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="gl"></canvas>
+  <canvas id="hud"></canvas>
+  <div id="intro">
+    <div id="intro-inner">
+      <h1 id="hello" aria-label="Here's your dandelion"></h1>
+      <button id="go" type="button">here</button>
+    </div>
+  </div>
+</div>
+<div id="err"></div>
+
+<script>
+(() => {
+'use strict';
+
+const DURATION = 30.0, REF_W = 1080, REF_H = 1920, HOLD = 2.4, FADE = 2.4;   // when the animation pauses on its last frame it fades to black over FADE seconds (HOLD = FADE: starts immediately), then the end page shows
+
+function showError(msg) {
+  const e = document.getElementById('err');
+  e.style.display = 'grid'; e.textContent = msg;
+}
+window.addEventListener('error', ev => showError('Error: ' + ev.message));
+
+// ============================================================================
+// MATH UTILITIES
+// ============================================================================
+const PI = Math.PI;
+const clamp01 = x => x < 0 ? 0 : (x > 1 ? 1 : x);
+function smoothstep(e0, e1, x) { const t = clamp01((x - e0) / Math.max(1e-8, e1 - e0)); return t * t * (3 - 2 * t); }
+function smootherstep(e0, e1, x) { const t = clamp01((x - e0) / Math.max(1e-8, e1 - e0)); return t * t * t * (t * (t * 6 - 15) + 10); }
+const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const vlen = a => Math.hypot(a[0], a[1], a[2]);
+const vnorm = a => { const l = Math.max(1e-8, vlen(a)); return [a[0]/l, a[1]/l, a[2]/l]; };
+const vadd = (a, b) => [a[0]+b[0], a[1]+b[1], a[2]+b[2]];
+const vsub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+const vmul = (a, s) => [a[0]*s, a[1]*s, a[2]*s];
+
+// row-major 3x3
+function rotX(a) { const c = Math.cos(a), s = Math.sin(a); return [1,0,0, 0,c,-s, 0,s,c]; }
+function rotY(a) { const c = Math.cos(a), s = Math.sin(a); return [c,0,s, 0,1,0, -s,0,c]; }
+function mul3(A, B) {
+  const R = new Array(9);
+  for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++)
+    R[i*3+j] = A[i*3]*B[j] + A[i*3+1]*B[3+j] + A[i*3+2]*B[6+j];
+  return R;
+}
+const transpose3 = M => [M[0],M[3],M[6], M[1],M[4],M[7], M[2],M[5],M[8]];
+
+// Seeded PRNG (mulberry32) — stands in for numpy RandomState
+function makeRng(seed) {
+  let a = seed >>> 0;
+  const next = () => { a = (a + 0x6D2B79F5) >>> 0; let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  return { uniform: (lo = 0, hi = 1) => lo + (hi - lo) * next() };
+}
+
+function buildBasisFromDir(direction) {
+  let up = [0, 1, 0];
+  const y = vnorm(direction);
+  if (Math.abs(dot(y, up)) > 0.95) up = [0, 0, 1];
+  const x = vnorm(cross(up, y));
+  const z = vnorm(cross(x, y));
+  return { X: x, Y: y, Z: z };
+}
+const applyBasis = (B, p) => [
+  B.X[0]*p[0] + B.Y[0]*p[1] + B.Z[0]*p[2],
+  B.X[1]*p[0] + B.Y[1]*p[1] + B.Z[1]*p[2],
+  B.X[2]*p[0] + B.Y[2]*p[1] + B.Z[2]*p[2]];
+
+function evalBezier(p0, p1, p2, p3, u) {
+  const om = 1 - u;
+  const pos = [0,0,0], tan = [0,0,0];
+  for (let k = 0; k < 3; k++) {
+    pos[k] = om*om*om*p0[k] + 3*om*om*u*p1[k] + 3*om*u*u*p2[k] + u*u*u*p3[k];
+    tan[k] = 3*om*om*(p1[k]-p0[k]) + 6*om*u*(p2[k]-p1[k]) + 3*u*u*(p3[k]-p2[k]);
+  }
+  return [pos, tan];
+}
+
+function bishopFrame(T) {
+  const n = T.length, N1 = new Array(n), N2 = new Array(n);
+  const t0 = T[0];
+  let ref = [0, 0, 1];
+  if (Math.abs(dot(t0, ref)) > 0.9) ref = [1, 0, 0];
+  let n1 = vnorm(cross(t0, ref));
+  let n2 = cross(t0, n1);
+  N1[0] = n1; N2[0] = n2;
+  for (let i = 1; i < n; i++) {
+    const ti = T[i];
+    let pr = vsub(n1, vmul(ti, dot(n1, ti)));
+    let l = vlen(pr);
+    if (l < 1e-6) { pr = cross(ti, n2); l = vlen(pr); }
+    n1 = vmul(pr, 1 / Math.max(1e-8, l));
+    n2 = cross(ti, n1);
+    N1[i] = n1; N2[i] = n2;
+  }
+  return [N1, N2];
+}
+
+// ============================================================================
+// ELEMENT (parametric surface) — mesh + normals + colours + timing
+// ============================================================================
+function computeNormals(P, Nu, Nv, N, wrapV) {
+  N.fill(0);
+  for (let i = 0; i < Nu - 1; i++) {
+    for (let j = 0; j < Nv - 1; j++) {
+      const a = (i*Nv + j)*3, b = ((i+1)*Nv + j)*3, c = ((i+1)*Nv + j + 1)*3, d = (i*Nv + j + 1)*3;
+      const ux = 0.5*((P[b]-P[a]) + (P[c]-P[d])), uy = 0.5*((P[b+1]-P[a+1]) + (P[c+1]-P[d+1])), uz = 0.5*((P[b+2]-P[a+2]) + (P[c+2]-P[d+2]));
+      const vx = 0.5*((P[d]-P[a]) + (P[c]-P[b])), vy = 0.5*((P[d+1]-P[a+1]) + (P[c+1]-P[b+1])), vz = 0.5*((P[d+2]-P[a+2]) + (P[c+2]-P[b+2]));
+      let nx = vy*uz - vz*uy, ny = vz*ux - vx*uz, nz = vx*uy - vy*ux;
+      const l = Math.hypot(nx, ny, nz);
+      if (l < 1e-12) continue;
+      nx /= l; ny /= l; nz /= l;
+      N[a] += nx; N[a+1] += ny; N[a+2] += nz;
+      N[b] += nx; N[b+1] += ny; N[b+2] += nz;
+      N[c] += nx; N[c+1] += ny; N[c+2] += nz;
+      N[d] += nx; N[d+1] += ny; N[d+2] += nz;
+    }
+  }
+  if (wrapV) {
+    for (let i = 0; i < Nu; i++) {
+      const a = (i*Nv)*3, b = (i*Nv + Nv - 1)*3;
+      for (let k = 0; k < 3; k++) { const s = N[a+k] + N[b+k]; N[a+k] = s; N[b+k] = s; }
+    }
+  }
+  for (let k = 0; k < N.length; k += 3) {
+    const l = Math.max(1e-8, Math.hypot(N[k], N[k+1], N[k+2]));
+    N[k] /= l; N[k+1] /= l; N[k+2] /= l;
+  }
+}
+
+function makeElement(kind, P, C, Nu, Nv, o) {
+  const el = Object.assign({
+    kind, Nu, Nv, pos: P, col: C,
+    sss: 0.35, spec: 0.25, shin: 18, wireColor: [1, 1, 1], strideU: 4, strideV: 3,
+    isPetal: false, Pclosed: null, papillae: null, wrapV: false,
+  }, o);
+  const nv = Nu * Nv;
+  el.uv = new Float32Array(nv * 2);
+  for (let i = 0; i < Nu; i++) for (let j = 0; j < Nv; j++) {
+    const k = (i*Nv + j)*2;
+    el.uv[k] = i / (Nu - 1);
+    el.uv[k+1] = Math.abs(-1 + 2*j/(Nv - 1));
+  }
+  el.qEff = new Float32Array((Nu-1)*(Nv-1));   // same blend as the Python per-quad eff_u
+  for (let i = 0; i < Nu-1; i++) for (let j = 0; j < Nv-1; j++) {
+    const uq = ((i + 0.5) / (Nu - 1));
+    const v0 = Math.abs(-1 + 2*j/(Nv-1)), v1 = Math.abs(-1 + 2*(j+1)/(Nv-1));
+    el.qEff[i*(Nv-1) + j] = 0.85*uq + 0.15*0.5*(v0 + v1);
+  }
+  el.nrm = new Float32Array(nv * 3);
+  computeNormals(el.pos, Nu, Nv, el.nrm, el.wrapV);
+
+  const tri = [];
+  for (let i = 0; i < Nu-1; i++) for (let j = 0; j < Nv-1; j++) {
+    const a = i*Nv + j, b = (i+1)*Nv + j, c = (i+1)*Nv + j + 1, d = i*Nv + j + 1;
+    tri.push(a, b, c, a, c, d);
+  }
+  el.triIdx = new Uint16Array(tri);
+
+  const vIdx = [];
+  for (let j = 0; j < Nv; j += el.strideV) vIdx.push(j);
+  if (vIdx[vIdx.length-1] !== Nv - 1) vIdx.push(Nv - 1);
+  el.vIdx = vIdx;
+  const ln = [];
+  for (const j of vIdx) for (let i = 0; i < Nu-1; i++) ln.push(i*Nv + j, (i+1)*Nv + j);
+  for (let i = 0; i < Nu; i += el.strideU) for (let j = 0; j < Nv-1; j++) ln.push(i*Nv + j, i*Nv + j + 1);
+  el.lineIdx = new Uint16Array(ln);
+  el.lastB = -1;
+  return el;
+}
+
+// ============================================================================
+// GEOMETRY GENERATORS (tiger lilies)
+// ============================================================================
+function genStemTube(p0, p1, p2, p3, rBase, rTip, Nu, Nv, colBase, colTip, wt0, wt1, st0, st1) {
+  const pos = [], T = [];
+  for (let i = 0; i < Nu; i++) {
+    const [p, t] = evalBezier(p0, p1, p2, p3, i/(Nu-1));
+    pos.push(p); T.push(vnorm(t));
+  }
+  const [N1, N2] = bishopFrame(T);
+  const P = new Float32Array(Nu*Nv*3), C = new Float32Array(Nu*Nv*3);
+  for (let i = 0; i < Nu; i++) {
+    const u = i/(Nu-1);
+    let r = rBase*(1-u) + rTip*u;
+    if (u > 0.90) r *= 1 + 0.25*smoothstep(0.90, 1.0, u);
+    for (let j = 0; j < Nv; j++) {
+      const th = (-1 + 2*j/(Nv-1) + 1) * PI;
+      const rad = r * (1 + 0.025*Math.cos(6*th));
+      const co = Math.cos(th), si = Math.sin(th), k = (i*Nv + j)*3;
+      for (let a = 0; a < 3; a++) {
+        P[k+a] = pos[i][a] + rad*(co*N1[i][a] + si*N2[i][a]);
+        C[k+a] = ((1-u)*colBase[a] + u*colTip[a]) * (0.95 + 0.05*Math.cos(6*th));
+      }
+    }
+  }
+  const el = makeElement('stem', P, C, Nu, Nv, {
+    wire_t0: wt0, wire_t1: wt1, surf_t0: st0, surf_t1: st1,
+    sss: 0.22, spec: 0.25, shin: 18, wireColor: [0.38, 0.88, 0.50], strideU: 6, strideV: 4, wrapV: true });
+  return [el, pos, T];
+}
+
+// ---- generic leaf (tiger lily leaves) ----------------
+const LEAF_TIGER = { cD:[0.08,0.24,0.08], cM:[0.19,0.46,0.15], cV:[0.58,0.74,0.44], cT:[0.30,0.52,0.18], cG:[0.54,0.70,0.50] };
+
+function genLeaf(origin, azimuth, length, width, archDrop, twist, wt0, wt1, st0, st1, o) {
+  const { pal, peak, rise, reachF, veins, lobe } = o;
+  const { cD, cM, cV, cT, cG } = pal;
+  const Nu = o.Nu || 40, Nv = 17;
+  const P = new Float32Array(Nu*Nv*3), C = new Float32Array(Nu*Nv*3);
+  const ca = Math.cos(azimuth), sa = Math.sin(azimuth);
+  for (let i = 0; i < Nu; i++) {
+    const U = i/(Nu-1);
+    let wProf = width*Math.pow(Math.max(0, Math.sin(PI*Math.pow(U, peak))), 0.85)*(1 - 0.25*U) + 0.35*width*Math.pow(1-U, 5);
+    wProf *= 1 + lobe*Math.sin(9*PI*U)*smoothstep(0.1, 0.5, U);
+    if (o.teeth) wProf *= 1 + o.tAmp*(1 - 2*((U*o.teeth) % 1))*smoothstep(0.12, 0.45, U);   // saw-toothed margin (dandelion)
+    const reach = length*(reachF*U + 0.10*Math.sin(0.5*PI*U));
+    const elev = length*(rise*U - archDrop*Math.pow(U, 1.8));
+    const tw = twist*Math.pow(U, 1.3);
+    for (let j = 0; j < Nv; j++) {
+      const V = -1 + 2*j/(Nv-1);
+      const fold = 0.09*width*Math.pow(Math.abs(V), 1.2)*(1 - 0.4*U);
+      const wave = 0.04*width*V*V*Math.sin(14*U + 1.3*V)*smoothstep(0.1, 0.5, U);
+      const f = fold + wave;
+      const xl = wProf*V*Math.cos(tw) - f*Math.sin(tw);
+      const zl = elev + wProf*V*Math.sin(tw) + f*Math.cos(tw);
+      const yl = reach;
+      const k = (i*Nv + j)*3;
+      P[k]   = origin[0] + ca*xl + sa*yl;
+      P[k+1] = origin[1] + zl;
+      P[k+2] = origin[2] - sa*xl + ca*yl;
+      const mid = Math.exp(-Math.pow(V/0.08, 2));
+      const edge = Math.pow(Math.abs(V), 1.4);
+      const vn = veins ? 1 - 0.16*(0.5 - 0.5*Math.cos(V*veins*PI))*smoothstep(0.04, 0.3, U) : 1;
+      for (let a = 0; a < 3; a++) {
+        let c = (1-edge)*cM[a] + edge*cD[a];
+        c = c*(1 - 0.30*U*U) + cT[a]*(0.30*U*U);
+        c = c*(1 - 0.50*mid) + cV[a]*(0.50*mid);
+        C[k+a] = (c*0.82 + cG[a]*0.18)*vn;     // waxy glaucous bloom
+      }
+    }
+  }
+  return makeElement('leaf', P, C, Nu, Nv, {
+    wire_t0: wt0, wire_t1: wt1, surf_t0: st0, surf_t1: st1,
+    sss: 0.26, spec: 0.40, shin: 30, wireColor: [0.50, 0.92, 0.70], strideU: 7, strideV: 4 });
+}
+
+// ---- generic tube along a cubic Bezier with a radius + colour function ---------
+function genTube(p0, p1, p2, p3, Nu, Nv, radFn, colFn, opt, xf) {
+  const pos = [], T = [];
+  for (let i = 0; i < Nu; i++) { const [p, t] = evalBezier(p0, p1, p2, p3, i/(Nu-1)); pos.push(p); T.push(vnorm(t)); }
+  const [N1, N2] = bishopFrame(T);
+  const P = new Float32Array(Nu*Nv*3), C = new Float32Array(Nu*Nv*3);
+  for (let i = 0; i < Nu; i++) {
+    const u = i/(Nu-1);
+    for (let j = 0; j < Nv; j++) {
+      const th = 2*PI*j/(Nv-1), r = radFn(u, th), co = Math.cos(th), si = Math.sin(th), k = (i*Nv + j)*3;
+      let w = [0,1,2].map(a => pos[i][a] + r*(co*N1[i][a] + si*N2[i][a]));
+      if (xf) w = xf(w);
+      P[k] = w[0]; P[k+1] = w[1]; P[k+2] = w[2];
+      const c = colFn(u, th);
+      C[k] = c[0]; C[k+1] = c[1]; C[k+2] = c[2];
+    }
+  }
+  return makeElement('tube', P, C, Nu, Nv, Object.assign({ wrapV: true, strideU: 4, strideV: 3 }, opt));
+}
+
+// ---- TIGER LILY ------------------------------------------------------------------
+// Six orange tepals (three narrow outer, three broader inner) that curl right back on
+// themselves into a "turk's cap", freckled with dark spots, around six long rusty-brown
+// stamens and a three-lobed pistil. Flowers nod from short side stalks off tall stems.
+
+function genTigerTepal(center, B, az, isInner, scale, openness, wt0, wt1, st0, st1, seed) {
+  const Nu = 60, Nv = 27;
+  const wMax = (isInner ? 0.36 : 0.27)*scale, length = (isInner ? 1.20 : 1.24)*scale;
+  const wProf = new Float32Array(Nu);
+  for (let i = 0; i < Nu; i++) {
+    const U = i/(Nu-1);
+    const env = Math.pow(Math.max(0, Math.sin(PI*Math.pow(U, 0.60))), 0.72);
+    wProf[i] = wMax*env*(1 - 0.10*U*U*U) + 0.05*scale*Math.pow(1-U, 2.6);
+  }
+  const ca = Math.cos(az), sa = Math.sin(az);
+
+  function build(open) {
+    const thBase = isInner ? 0.16 : 0.28;
+    const thFlare = (isInner ? 0.70 : 0.84)*open + 0.12;
+    const thRec = (isInner ? 2.45 : 2.65)*Math.pow(open, 1.10);      // how far the tip curls back (radians)
+    const angles = new Float32Array(Nu), rMid = new Float32Array(Nu), yMid = new Float32Array(Nu);
+    for (let i = 0; i < Nu; i++) {
+      const U = i/(Nu-1);
+      angles[i] = thBase + thFlare*smoothstep(0.04, 0.58, U) + (thRec - thFlare)*Math.pow(smoothstep(0.40, 1.0, U), 1.2);
+    }
+    const ds = length/(Nu-1);
+    rMid[0] = (isInner ? 0.034 : 0.070)*scale;
+    yMid[0] = (isInner ? 0.030 : 0.0)*scale;
+    for (let i = 1; i < Nu; i++) {
+      const ang = 0.5*(angles[i-1] + angles[i]);
+      rMid[i] = rMid[i-1] + ds*Math.sin(ang);
+      yMid[i] = yMid[i-1] + ds*Math.cos(ang);
+    }
+    const rAmp = (isInner ? 0.034 : 0.022)*scale*open, phase = isInner ? 0.85 : -0.75;
+    const out = new Float32Array(Nu*Nv*3);
+    for (let i = 0; i < Nu; i++) {
+      const U = i/(Nu-1), outR = Math.cos(angles[i]), outY = -Math.sin(angles[i]);
+      const rEnvU = Math.max(0, Math.sin(PI*U))*smoothstep(0.15, 0.88, U);
+      const wrapR = rMid[i] + 0.16*scale;
+      const cylBlend = 1 - 0.55*smoothstep(0.35, 0.85, U);
+      for (let j = 0; j < Nv; j++) {
+        const V = -1 + 2*j/(Nv-1);
+        const furrow = 0.026*scale*Math.exp(-Math.pow(V/0.16, 2))*(1 - 0.60*U);
+        const reflex = 0.040*scale*V*V*smoothstep(0.35, 0.90, U);
+        const ruffle = rAmp*rEnvU*Math.pow(Math.abs(V), 2.3)*Math.sin(6*PI*U + phase*Math.sign(V));
+        const disp = furrow + reflex + ruffle;
+        const phiEff = ((wProf[i]*V)/wrapR)*cylBlend;
+        const xPlanar = (wProf[i]*V)*(1 - cylBlend);
+        const rS = wrapR*Math.cos(phiEff) - 0.16*scale + disp*outR;
+        const xS = wrapR*Math.sin(phiEff) + xPlanar;
+        const yL = yMid[i] + disp*outY;
+        const w = applyBasis(B, [xS*ca + rS*sa, yL, -xS*sa + rS*ca]);
+        const k = (i*Nv + j)*3;
+        out[k] = center[0] + w[0]; out[k+1] = center[1] + w[1]; out[k+2] = center[2] + w[2];
+      }
+    }
+    return out;
+  }
+  const P = build(openness);
+  const Pc = build(Math.max(0.28, openness*0.45));
+
+  const cGreen = [0.56, 0.70, 0.12], cBase = [1.00, 0.66, 0.08], cBody = [0.98, 0.40, 0.04], cTip = [0.88, 0.22, 0.03], cRib = [1.00, 0.58, 0.14];
+  const C = new Float32Array(Nu*Nv*3);
+  for (let i = 0; i < Nu; i++) {
+    const U = i/(Nu-1);
+    const toBody = smoothstep(0.02, 0.35, U), toTip = smoothstep(0.55, 1.0, U);
+    const nectU = 1 - smoothstep(0.03, 0.26, U);
+    const midU = smoothstep(0.10, 0.25, U)*(1 - smoothstep(0.70, 1.0, U));
+    const veinU = smoothstep(0.08, 0.88, U);
+    for (let j = 0; j < Nv; j++) {
+      const V = -1 + 2*j/(Nv-1), aV = Math.abs(V);
+      const nect = nectU*Math.exp(-Math.pow(V/(0.40 - 0.2*U), 2));
+      const midrib = midU*Math.exp(-Math.pow(V/0.09, 2));
+      const edge = 0.35*smoothstep(0.6, 1.0, aV);
+      const rib = 0.5 + 0.5*Math.cos(V*14*PI);
+      const k = (i*Nv + j)*3;
+      for (let a = 0; a < 3; a++) {
+        let c = cBase[a]*(1 - toBody) + cBody[a]*toBody;
+        c = c*(1 - toTip) + cTip[a]*toTip;
+        c = c*(1 - 0.55*midrib) + cRib[a]*(0.55*midrib);
+        c *= 1 - edge*0.18;
+        c *= 1 - 0.07*(1 - rib)*veinU;
+        c = c*(1 - 0.85*nect) + cGreen[a]*(0.85*nect);
+        C[k+a] = c;
+      }
+    }
+  }
+
+  // dark raised spots, scattered over the lower two thirds of each tepal
+  const rng = makeRng(seed);
+  const papillae = [];
+  const nPap = isInner ? 24 : 20;
+  for (let n = 0; n < nPap; n++) {
+    const pu = rng.uniform(0.14, 0.68);
+    const side = rng.uniform() < 0.5 ? -1 : 1;
+    const pv = side*rng.uniform(0.06, 0.66);
+    const ui = Math.min(Nu-2, Math.max(1, Math.round(pu*(Nu-1))));
+    const vi = Math.min(Nv-2, Math.max(1, Math.round(((pv + 1)*0.5)*(Nv-1))));
+    const rad = rng.uniform(1.8, 3.0)*(0.6 + 0.6*scale);
+    papillae.push({ idx: ui*Nv + vi, r: rad, effU: 0.85*pu + 0.15*Math.abs(pv) });
+  }
+
+  const el = makeElement('petal', P, C, Nu, Nv, {
+    wire_t0: wt0, wire_t1: wt1, surf_t0: st0, surf_t1: st1,
+    sss: 0.44, spec: 0.28, shin: 24, wireColor: [1.0, 0.62, 0.32], strideU: 8, strideV: 4,
+    isPetal: true, Pclosed: Pc, papillae });
+  el.Pfull = Float32Array.from(P);
+  el.papCore = [0.13, 0.03, 0.10]; el.papRim = [0.40, 0.09, 0.14];
+  return el;
+}
+
+function genTigerStamens(center, B, scale, wt0, wt1, st0, st1) {
+  const els = [];
+  const toWorld = p => { const w = applyBasis(B, p); return [center[0]+w[0], center[1]+w[1], center[2]+w[2]]; };
+
+  // central pistil with a three-lobed, rusty stigma
+  {
+    const Nu = 28, Nv = 13;
+    const p0 = [0, 0, 0], p1 = vmul([0.02, 0.36, 0.03], scale), p2 = vmul([0.04, 0.72, 0.07], scale), p3 = vmul([0.02, 1.02, 0.14], scale);
+    const pos = [], T = [];
+    for (let i = 0; i < Nu; i++) { const [p, t] = evalBezier(p0, p1, p2, p3, i/(Nu-1)); pos.push(p); T.push(vnorm(t)); }
+    const [N1, N2] = bishopFrame(T);
+    const P = new Float32Array(Nu*Nv*3), C = new Float32Array(Nu*Nv*3);
+    const cG = [0.62, 0.74, 0.34], cS = [0.74, 0.34, 0.12];
+    for (let i = 0; i < Nu; i++) {
+      const u = i/(Nu-1);
+      const tipClose = u > 0.92 ? Math.pow(Math.max(1e-12, Math.sin(PI*u)), 0.22) : 1.0;
+      const baseR = scale*0.020*(1 - 0.20*u);
+      const mix = smoothstep(0.82, 0.92, u);
+      for (let j = 0; j < Nv; j++) {
+        const th = (-1 + 2*j/(Nv-1) + 1)*PI;
+        let r = baseR;
+        if (u > 0.84) {
+          const sw = Math.sin(PI*(u - 0.84)/0.16);
+          r = (baseR + scale*0.026*sw*(1 + 0.45*Math.cos(3*th)))*tipClose;
+        }
+        const co = Math.cos(th), si = Math.sin(th), k = (i*Nv + j)*3;
+        const q = [0,1,2].map(a => pos[i][a] + r*(co*N1[i][a] + si*N2[i][a]));
+        const w = toWorld(q);
+        P[k] = w[0]; P[k+1] = w[1]; P[k+2] = w[2];
+        for (let a = 0; a < 3; a++) C[k+a] = (1-mix)*cG[a] + mix*cS[a];
+      }
+    }
+    els.push(makeElement('pistil', P, C, Nu, Nv, {
+      wire_t0: wt0, wire_t1: wt1, surf_t0: st0, surf_t1: st1,
+      sss: 0.30, spec: 0.38, shin: 28, wireColor: [1.0, 0.75, 0.45], strideU: 6, strideV: 4, wrapV: true }));
+  }
+
+  for (let k = 0; k < 6; k++) {
+    const az = k*(PI/3) + 0.26, ca = Math.cos(az), sa = Math.sin(az);
+    const flare = (0.30 + 0.03*(k % 2))*scale, hTip = (0.90 + 0.04*(k % 3))*scale;
+    const fp0 = [0.028*scale*ca, 0.02*scale, 0.028*scale*sa];
+    const fp1 = [0.075*scale*ca, 0.34*scale, 0.075*scale*sa];
+    const fp2 = [0.200*scale*ca, 0.68*scale, 0.200*scale*sa];
+    const fp3 = [flare*ca, hTip, flare*sa];
+
+    const Nu = 22, Nv = 8;
+    const fpos = [], Tf = [];
+    for (let i = 0; i < Nu; i++) { const [p, t] = evalBezier(fp0, fp1, fp2, fp3, i/(Nu-1)); fpos.push(p); Tf.push(vnorm(t)); }
+    const [N1, N2] = bishopFrame(Tf);
+    const P = new Float32Array(Nu*Nv*3), C = new Float32Array(Nu*Nv*3);
+    const cB = [0.66, 0.80, 0.38], cTp = [0.96, 0.80, 0.50];
+    for (let i = 0; i < Nu; i++) {
+      const u = i/(Nu-1), rf = scale*0.012*(1 - 0.45*u), mix = smoothstep(0.15, 0.75, u);
+      for (let j = 0; j < Nv; j++) {
+        const th = (-1 + 2*j/(Nv-1) + 1)*PI, co = Math.cos(th), si = Math.sin(th), kk = (i*Nv + j)*3;
+        const w = toWorld([0,1,2].map(a => fpos[i][a] + rf*(co*N1[i][a] + si*N2[i][a])));
+        P[kk] = w[0]; P[kk+1] = w[1]; P[kk+2] = w[2];
+        for (let a = 0; a < 3; a++) C[kk+a] = (1-mix)*cB[a] + mix*cTp[a];
+      }
+    }
+    const sd = 0.06*k;
+    els.push(makeElement('filament', P, C, Nu, Nv, {
+      wire_t0: wt0 + sd, wire_t1: wt1 + sd*0.5, surf_t0: st0 + sd, surf_t1: st1 + sd*0.5,
+      sss: 0.35, spec: 0.25, shin: 20, wireColor: [0.95, 0.90, 0.65], strideU: 5, strideV: 3, wrapV: true }));
+
+    // big, dark, rust-dusted anther
+    const Na = 14, Nva = 10;
+    const antherLen = 0.20*scale;
+    const radDir = [ca, 0, sa], tanDir = [-sa, 0, ca];
+    const aAxis = vnorm(vadd(vadd(vmul(tanDir, 0.75), [0, 0.35, 0]), vmul(radDir, 0.25)));
+    const an1 = vnorm(cross(aAxis, radDir)), an2 = vnorm(cross(aAxis, an1));
+    const Pa = new Float32Array(Na*Nva*3), Ca = new Float32Array(Na*Nva*3);
+    const c1 = [0.34, 0.07, 0.06], c2 = [0.70, 0.26, 0.08];
+    for (let i = 0; i < Na; i++) {
+      const ua = i/(Na-1), sAlong = (ua - 0.5)*antherLen;
+      const env = Math.pow(Math.max(0, Math.sin(PI*ua)), 0.60);
+      for (let j = 0; j < Nva; j++) {
+        const th = (-1 + 2*j/(Nva-1) + 1)*PI, co = Math.cos(th), si = Math.sin(th);
+        const ra = 0.030*scale*env*(1 + 0.28*Math.cos(2*th));
+        const w = toWorld([0,1,2].map(a => fp3[a] + sAlong*aAxis[a] + ra*(co*an1[a] + si*an2[a])));
+        const kk = (i*Nva + j)*3;
+        Pa[kk] = w[0]; Pa[kk+1] = w[1]; Pa[kk+2] = w[2];
+        const grain = 0.5 + 0.5*Math.sin(19*ua + 7*th);
+        for (let a = 0; a < 3; a++) Ca[kk+a] = (1 - 0.55*grain)*c1[a] + 0.55*grain*c2[a];
+      }
+    }
+    els.push(makeElement('anther', Pa, Ca, Na, Nva, {
+      wire_t0: wt0 + 0.25 + sd, wire_t1: wt1 + 0.20 + sd*0.5, surf_t0: st0 + 0.25 + sd, surf_t1: st1 + sd*0.5,
+      sss: 0.22, spec: 0.15, shin: 10, wireColor: [1.0, 0.70, 0.30], strideU: 4, strideV: 3, wrapV: true }));
+  }
+  return els;
+}
+
+// A slim, pointed bud: green with the orange of the petals showing toward the tip.
+function genTigerBud(center, B, scale, wt0, wt1, st0, st1) {
+  const Nu = 34, Nv = 21;
+  const P = new Float32Array(Nu*Nv*3), C = new Float32Array(Nu*Nv*3);
+  const cG = [0.30, 0.52, 0.16], cO = [0.92, 0.46, 0.08], cT = [0.90, 0.80, 0.50];
+  const len = 1.05*scale;
+  for (let i = 0; i < Nu; i++) {
+    const U = i/(Nu-1);
+    const rProf = 0.16*scale*Math.pow(Math.max(0, Math.sin(PI*Math.pow(U, 0.62))), 1.05)*(1 - 0.10*U) + 0.022*scale*(1-U)*(1-U);
+    for (let j = 0; j < Nv; j++) {
+      const th = (-1 + 2*j/(Nv-1) + 1)*PI;
+      const R = rProf*(1 + 0.07*Math.cos(3*th)*Math.max(0, Math.sin(PI*U)));
+      const w = applyBasis(B, [R*Math.cos(th), len*U, R*Math.sin(th)]);
+      const k = (i*Nv + j)*3;
+      P[k] = center[0] + w[0]; P[k+1] = center[1] + w[1]; P[k+2] = center[2] + w[2];
+      const rose = smoothstep(0.40, 0.85, U)*(0.55 + 0.45*Math.cos(3*th)*0.5 + 0.2);
+      const tip = smoothstep(0.84, 0.99, U);
+      for (let a = 0; a < 3; a++) {
+        const c = (1-rose)*cG[a] + rose*cO[a];
+        C[k+a] = (1-tip)*c + tip*cT[a];
+      }
+    }
+  }
+  return makeElement('bud', P, C, Nu, Nv, {
+    wire_t0: wt0, wire_t1: wt1, surf_t0: st0, surf_t1: st1,
+    sss: 0.34, spec: 0.30, shin: 22, wireColor: [0.78, 0.92, 0.45], strideU: 6, strideV: 4, wrapV: true });
+}
+
+// A tiny dark bulbil where a leaf meets the stem.
+function genBulbil(c, r, t0) {
+  const a = [c[0], c[1] - r, c[2]], b = [c[0], c[1] + r, c[2]];
+  return genTube(a, [c[0], c[1] - r/3, c[2]], [c[0], c[1] + r/3, c[2]], b, 9, 11,
+    u => r*Math.pow(Math.max(0, Math.sin(PI*u)), 0.55),
+    () => [0.16, 0.07, 0.12],
+    { wire_t0: t0, wire_t1: t0 + 0.8, surf_t0: t0 + 0.3, surf_t1: t0 + 1.3, sss: 0.2, spec: 0.5, shin: 30,
+      wireColor: [0.7, 0.4, 0.6], strideU: 3, strideV: 4 });
+}
+
+// A single blade of grass: a thin, pointed ribbon that rises from its root and bends outward.
+function genBlade(o, az, len, wid, bend, tw, shade, wt0, wt1, st0, st1) {
+  const Nu = 12, Nv = 5;
+  const P = new Float32Array(Nu*Nv*3), C = new Float32Array(Nu*Nv*3);
+  const ca = Math.cos(az), sa = Math.sin(az);
+  const cB = [0.09, 0.24, 0.07], cT = [0.34 + 0.12*shade, 0.60, 0.18], cM = [0.50, 0.72, 0.30];
+  for (let i = 0; i < Nu; i++) {
+    const U = i/(Nu-1);
+    const wProf = wid*Math.pow(1 - U, 0.8);
+    const reach = len*bend*U*U, elev = len*U*(1 - 0.28*bend*U), t = tw*U;
+    for (let j = 0; j < Nv; j++) {
+      const V = -1 + 2*j/(Nv-1);
+      const xl = wProf*V*Math.cos(t), zl = elev + wProf*V*Math.sin(t), yl = reach + 0.35*wProf*Math.abs(V);   // V-folded blade
+      const k = (i*Nv + j)*3;
+      P[k] = o[0] + ca*xl + sa*yl; P[k+1] = o[1] + zl; P[k+2] = o[2] - sa*xl + ca*yl;
+      const mid = Math.exp(-Math.pow(V/0.30, 2));
+      for (let a = 0; a < 3; a++) C[k+a] = ((1 - U)*cB[a] + U*cT[a])*(1 - 0.35*mid) + cM[a]*0.35*mid*U;
+    }
+  }
+  return makeElement('blade', P, C, Nu, Nv, {
+    wire_t0: wt0, wire_t1: wt1, surf_t0: st0, surf_t1: st1,
+    sss: 0.30, spec: 0.35, shin: 28, wireColor: [0.55, 0.95, 0.60], strideU: 4, strideV: 2 });
+}
+
+// ============================================================================
+// SCENE ASSEMBLY — a bunch of tiger lilies: three tall stems, nodding flowers on side
+// stalks, buds at the tips, dark lance leaves and a thick tuft of grass at the roots.
+// The flowers grow, then the camera pulls back on the whole bunch.
+// ============================================================================
+function buildScene() {
+  const els = [];
+  const rng = makeRng(2024);
+  const cBase = [0.18, 0.30, 0.13], cTip = [0.30, 0.46, 0.20];
+  const BOT = -6.8;                         // stems run off the bottom of the frame
+  const late = j => ({ so: 5.5 + 2.0*j, w0: 7.5 + 2.0*j, s0: 8.7 + 2.0*j, m0: 11.5 + 2.0*j });
+
+  // parent: -1 = a main stem from the ground; otherwise it hangs off flowers[parent]'s stem at fraction u
+  const flowers = [
+    /* 0 */ { type:'bud',    parent:-1, center:[ 0.00, 3.95, 0.05], dir:[ 0.05, 1.0, 0.10], scale:0.50, base:[ 0.05, 0.00], so:0.0, w0:3.0, s0:5.0 },
+    /* 1 */ { type:'flower', parent: 0, u:0.86, center:[ 0.85, 3.05, 0.35], dir:[ 0.75, 0.25, 0.65], scale:0.56, open:1.00, rot:0.20, so:1.6, w0:2.2, s0:4.2, m0:7.0 },
+    /* 2 */ { type:'flower', parent: 0, u:0.74, center:[-0.80, 2.45, 0.30], dir:[-0.75, 0.20, 0.65], scale:0.52, open:0.90, rot:0.80, so:1.4, w0:2.6, s0:4.6, m0:7.3 },
+    /* 3 */ { type:'flower', parent:-1, center:[-1.95, 2.35,-0.05], dir:[-0.80, 0.30, 0.50], scale:0.50, open:0.85, rot:0.50, base:[-0.50, 0.05], so:0.2, w0:3.0, s0:5.2, m0:7.6 },
+    /* 4 */ { type:'bud',    parent: 3, u:0.82, center:[-1.35, 3.15, 0.00], dir:[-0.20, 1.0, 0.20], scale:0.40, so:1.8, w0:3.4, s0:5.6 },
+    /* 5 */ { type:'flower', parent:-1, center:[ 2.00, 2.10, 0.10], dir:[ 0.80, 0.20, 0.55], scale:0.50, open:0.90, rot:0.30, base:[ 0.55,-0.05], so:0.1, w0:3.2, s0:5.4, m0:7.8 },
+    /* 6 */ { type:'flower', parent:-1, center:[ 2.20, 0.60, 0.15], dir:[ 0.80, 0.05, 0.60], scale:0.46, open:0.90, rot:0.60, base:[ 0.75, 0.05], so:0.3, w0:3.6, s0:5.8, m0:8.2 },
+    /* 7 */ { type:'flower', parent:-1, center:[-2.20, 0.10, 0.15], dir:[-0.80, 0.05, 0.60], scale:0.46, open:0.90, rot:0.20, base:[-0.75, 0.10], so:0.35, w0:3.8, s0:6.0, m0:8.4 },
+    // second wave
+    Object.assign({ type:'flower', parent: 5, u:0.70, center:[ 1.05, 1.15, 0.35], dir:[ 0.55,-0.35, 0.80], scale:0.46, open:0.90, rot:1.00 }, late(0)),
+    Object.assign({ type:'flower', parent: 3, u:0.60, center:[-1.25, 1.15, 0.35], dir:[-0.60,-0.30, 0.75], scale:0.46, open:0.90, rot:0.40 }, late(1)),
+    Object.assign({ type:'flower', parent: 0, u:0.62, center:[ 0.15, 1.75, 0.55], dir:[ 0.10,-0.10, 1.00], scale:0.44, open:0.90, rot:0.70 }, late(2)),
+    Object.assign({ type:'bud',    parent: 0, u:0.93, center:[ 0.55, 4.25,-0.15], dir:[ 0.30, 1.0, 0.10], scale:0.34 }, late(3)),
+  ];
+
+  // stems (main ones from the ground; side stalks branch off them) ending exactly at each head
+  const stemCurves = [];
+  flowers.forEach(f => {
+    const dN = vnorm(f.dir), p3 = f.center;
+    let el, pos;
+    if (f.parent < 0) {
+      const p2 = vsub(p3, vmul(dN, 0.9));
+      const p0 = [f.base[0], BOT, f.base[1]];
+      const p1 = [p0[0] + 0.12*(p2[0] - p0[0]), BOT + 1.25, p0[2] + 0.12*(p2[2] - p0[2])];
+      [el, pos] = genStemTube(p0, p1, p2, p3, 0.034, 0.026, 56, 13, cBase, cTip, f.so, f.so + 1.4, f.so + 0.3, f.so + 2.1);
+    } else {
+      const par = stemCurves[f.parent], p0 = par[Math.round(f.u*(par.length - 1))];
+      const sgn = Math.sign(p3[0] - p0[0]) || 1;
+      const p1 = [p0[0] + 0.25*sgn, p0[1] + 0.35, p0[2] + 0.10];
+      const p2 = vsub(p3, vmul(dN, 0.45));
+      [el, pos] = genStemTube(p0, p1, p2, p3, 0.021, 0.017, 28, 9, cBase, cTip, f.so, f.so + 1.0, f.so + 0.2, f.so + 1.5);
+    }
+    els.push(el); stemCurves.push(pos);
+  });
+
+  // the heads
+  flowers.forEach((f, fi) => {
+    const B = buildBasisFromDir(f.dir);
+    const w1 = f.w0 + 2.8, s1 = f.s0 + 3.6;
+    const SC = f.scale*(f.type === 'bud' ? 1.25 : 1.45);        // on-screen size of the head
+    if (f.type === 'bud') { els.push(genTigerBud(f.center, B, SC, f.w0, w1, f.s0, s1)); return; }
+    for (let k = 0; k < 3; k++) {
+      const dly = 0.12*k;
+      els.push(genTigerTepal(f.center, B, f.rot + k*(2*PI/3), false, SC, f.open,
+        f.w0 + dly, w1 + dly, f.s0 + dly, s1 + dly, 100 + fi*10 + k));
+    }
+    for (let k = 0; k < 3; k++) {
+      const dly = 0.18 + 0.12*k;
+      els.push(genTigerTepal(f.center, B, f.rot + (k + 0.5)*(2*PI/3), true, SC, f.open,
+        f.w0 + dly, w1 + dly, f.s0 + dly, s1 + dly, 200 + fi*10 + k));
+    }
+    els.push(...genTigerStamens(f.center, B, SC, f.m0, f.m0 + 1.3, f.m0 + 0.4, f.m0 + 2.4));
+  });
+
+  // lance-shaped leaves climbing the three main stems, with a dark bulbil in some axils
+  [0, 3, 5, 6, 7].forEach((si, mi) => {
+    const pos = stemCurves[si], side0 = Math.sign(flowers[si].center[0]) || 1;
+    [0.22, 0.32, 0.42, 0.52, 0.62, 0.72].forEach((u, k) => {
+      const origin = pos[Math.round(u*(pos.length - 1))];
+      const side = (k % 2 ? -1 : 1)*side0;
+      const az = side*(1.0 + 0.35*(k % 3)) + 0.25*mi;
+      const len = 1.75 - 0.12*k, t0 = 0.6 + 0.14*k + 0.2*mi;
+      els.push(genLeaf(origin, az, len, 0.25 - 0.010*k, 0.32 + 0.02*k, -side*0.2,
+        t0 + 0.75, t0 + 2.10, t0 + 1.35, t0 + 3.15,
+        { pal: LEAF_TIGER, peak: 0.62, rise: 0.55, reachF: 0.62, veins: 7, lobe: 0 }));
+      if (k % 2 === 0) els.push(genBulbil([origin[0] + 0.03*side, origin[1] + 0.02, origin[2] + 0.02], 0.032, t0 + 1.4));
+    });
+  });
+
+  // a thick tuft of grass around the roots so the base never looks bare
+  const NG = 170;
+  for (let i = 0; i < NG; i++) {
+    const u = rng.uniform(), th = rng.uniform(0, 2*PI), h = rng.uniform();
+    const rad = 0.15 + 2.6*Math.sqrt(u);
+    const ox = rad*Math.cos(th), oz = 0.55*rad*Math.sin(th);
+    const oy = rng.uniform(-6.8, -3.0);
+    const len = (0.9 + 1.7*(1 - u)*h + 0.7*h)*(oy < -4.2 ? 1.25 : 1.0) + Math.max(0, -4.4 - oy)*0.6;
+    const az = Math.PI/2 - th + rng.uniform(-0.7, 0.7);
+    const d = 0.3 + 0.02*i;
+    els.push(genBlade([ox, oy, oz], az, len, rng.uniform(0.07, 0.12), rng.uniform(0.25, 0.95), rng.uniform(-0.4, 0.4), h,
+      d, d + 1.4, d + 0.4, d + 2.0));
+  }
+  return els;
+}
+
+// ============================================================================
+// WEBGL RENDERER
+// ============================================================================
+const stage = document.getElementById('stage');
+const glCanvas = document.getElementById('gl');
+const hudCanvas = document.getElementById('hud');
+const gl = glCanvas.getContext('webgl2', { antialias: false, alpha: false, depth: false, stencil: false, powerPreference: 'high-performance' });
+if (!gl) { showError('This page needs WebGL2, which your browser or device does not provide.'); return; }
+const hud = hudCanvas.getContext('2d');
+
+const BAND = 0.14;   // width of the soft dissolve front where glowing lines turn into solid surface
+
+const PROJ = `
+uniform mat3 uCam; uniform vec3 uTarget; uniform float uDist;
+vec4 projectPos(vec3 world, float zoff) {
+  vec3 r = uCam * (world - uTarget);
+  float z = max(uDist - r.z, 0.2);
+  float nx = 1660.0 * r.x / (z * 540.0);
+  float ny = -0.06 + 1660.0 * r.y / (z * 960.0);
+  float n = 0.5, f = 14.0, zd = z + zoff;
+  return vec4(nx * z, ny * z, (f + n) / (f - n) * zd - 2.0 * f * n / (f - n), z);
+}`;
+
+const SHADE = `
+vec3 shade(vec3 Nc, vec3 base, float sssS, float specS, float shin) {
+  vec3 Lk = normalize(vec3(-0.42, 0.62, 0.66));
+  vec3 Lf = normalize(vec3(0.65, -0.20, 0.73));
+  vec3 V = vec3(0.0, 0.0, 1.0);
+  vec3 N = Nc.z < 0.0 ? -Nc : Nc;
+  float nk = dot(N, Lk);
+  float dk = clamp((nk + 0.25) / 1.25, 0.0, 1.0);
+  float df = clamp((dot(N, Lf) + 0.40) / 1.40, 0.0, 1.0);
+  float ndv = clamp(N.z, 0.0, 1.0);
+  float fres = pow(1.0 - ndv, 2.2);
+  float back = clamp(-nk * 0.6 + 0.45, 0.0, 1.0);
+  float sss = sssS * (0.55 * fres + 0.45 * back);
+  vec3 H = normalize(Lk + V);
+  float spec = specS * pow(clamp(dot(N, H), 0.0, 1.0), shin);
+  vec3 lit = base * (0.24 + 0.72 * dk * vec3(1.04, 1.01, 0.98) + 0.22 * df * vec3(0.78, 0.86, 0.95))
+           + base * sss * vec3(1.05, 0.82, 0.88)
+           + spec * vec3(1.0, 0.98, 0.95);
+  lit = clamp(lit, 0.0, 1.35);
+  lit = lit / (1.0 + 0.18 * lit) * 1.14;
+  return clamp(lit, 0.0, 1.0);
+}`;
+
+const FS_VERT = `#version 300 es
+out vec2 vUV;
+void main() {
+  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+  vUV = p; gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}`;
+
+const SRC = {
+  bg: [FS_VERT, `#version 300 es
+precision highp float; in vec2 vUV; out vec4 o;
+void main() {
+  float x = vUV.x * 2.0 - 1.0, y = (1.0 - vUV.y) * 2.0 - 1.0;
+  float r2 = pow(x * 0.95, 2.0) + pow((y + 0.08) * 0.75, 2.0);
+  float glow = exp(-1.55 * r2);
+  float up = exp(-2.2 * (pow(x - 0.15, 2.0) + pow(y + 0.32, 2.0)));
+  o = vec4(vec3(16.0 + 26.0*glow + 22.0*up, 12.0 + 22.0*glow + 10.0*up, 14.0 + 24.0*glow + 12.0*up) / 255.0, 1.0);
+}`],
+  surf: [`#version 300 es
+layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(location=2) in vec3 aCol; layout(location=3) in vec2 aUV;
+${PROJ}
+out vec3 vNrm; out vec3 vCol; out vec2 vUV;
+void main() { vNrm = aNrm; vCol = aCol; vUV = aUV; gl_Position = projectPos(aPos, 0.0); }`,
+  `#version 300 es
+precision highp float;
+in vec3 vNrm; in vec3 vCol; in vec2 vUV;
+uniform mat3 uCam; uniform float uSProg, uSss, uSpec, uShin;
+out vec4 o;
+${SHADE}
+void main() {
+  float eff = 0.85 * vUV.x + 0.15 * vUV.y;
+  float d = uSProg * (1.0 + ${BAND.toFixed(3)}) - eff;           // distance behind the reveal front
+  float k = clamp(d / ${BAND.toFixed(3)}, 0.0, 1.0);             // 0 at the front -> 1 fully solid
+  k = k * k * (3.0 - 2.0 * k);
+  // screen-door dissolve: coverage rises smoothly from 0 to 1 across the band
+  float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+  if (k <= ign) discard;
+  vec3 c = shade(uCam * normalize(vNrm), vCol, uSss, uSpec, uShin);
+  if (uSProg < 0.995) {
+    float g = (d - 0.35 * ${BAND.toFixed(3)}) / (0.55 * ${BAND.toFixed(3)});
+    c = clamp(c + 0.50 * exp(-g * g) * vec3(1.0, 0.86, 0.55), 0.0, 1.0);
+  }
+  o = vec4(c, 1.0);
+}`],
+  wire: [`#version 300 es
+layout(location=0) in vec3 aPos; layout(location=3) in vec2 aUV;
+${PROJ}
+out vec2 vUV;
+void main() { vUV = aUV; gl_Position = projectPos(aPos, 0.0); }`,
+  `#version 300 es
+precision highp float; in vec2 vUV; uniform float uWMax, uSProg; uniform vec3 uColor; out vec4 o;
+void main() {
+  if (vUV.x > uWMax + 1e-4) discard;
+  // the lines melt away exactly where the solid surface is dissolving in
+  float k = clamp((uSProg * (1.0 + ${BAND.toFixed(3)}) - (0.85 * vUV.x + 0.15 * vUV.y)) / ${BAND.toFixed(3)}, 0.0, 1.0);
+  k = k * k * (3.0 - 2.0 * k);
+  o = vec4(uColor * (1.0 - k), 1.0);
+}`],
+  pap: [`#version 300 es
+layout(location=0) in vec3 aPos; layout(location=1) in float aR; layout(location=2) in vec3 aCore; layout(location=3) in vec3 aRim;
+${PROJ}
+uniform float uScale;
+out float vR; out vec3 vCore; out vec3 vRim; out float vSize;
+void main() {
+  vR = aR; vCore = aCore; vRim = aRim;
+  vSize = max(3.0, 2.0 * (aR + 2.0) * uScale);
+  gl_PointSize = vSize;
+  gl_Position = projectPos(aPos, -0.04);
+}`,
+  `#version 300 es
+precision highp float;
+in float vR; in vec3 vCore; in vec3 vRim; in float vSize; uniform float uScale; out vec4 o;
+void main() {
+  float d = length(gl_PointCoord - 0.5) * vSize / uScale;
+  float inCore = 1.0 - smoothstep(vR - 0.6, vR + 0.4, d);
+  float a = 1.0 - smoothstep(vR + 0.4, vR + 1.4, d);
+  if (a <= 0.01) discard;
+  o = vec4(mix(vRim, vCore, inCore), a);
+}`],
+  part: [`#version 300 es
+layout(location=0) in vec3 aPos; layout(location=1) in vec3 aCol; layout(location=2) in float aR;
+${PROJ}
+uniform float uScale;
+out vec3 vCol; out float vR; out float vSize; out float vSig;
+void main() {
+  vCol = aCol; vR = aR;
+  vSig = sqrt(3.2 * 3.2 + aR * aR * 0.5);
+  vSize = 6.0 * vSig * uScale;
+  gl_PointSize = vSize;
+  gl_Position = projectPos(aPos, 0.0);
+}`,
+  `#version 300 es
+precision highp float;
+in vec3 vCol; in float vR; in float vSize; in float vSig; uniform float uScale; out vec4 o;
+void main() {
+  float d = length(gl_PointCoord - 0.5) * vSize / uScale;
+  float core = 0.55 * (1.0 - smoothstep(vR - 0.7, vR + 0.5, d));
+  float halo = 0.85 * (1.0 - exp(-vR * vR / (2.0 * 3.2 * 3.2))) * exp(-d * d / (2.0 * vSig * vSig));
+  o = vec4(vCol * (core + halo), 1.0);
+}`],
+  bright: [FS_VERT, `#version 300 es
+precision highp float; in vec2 vUV; uniform sampler2D uTex; uniform vec2 uTexel; out vec4 o;
+vec3 b(vec2 uv) { return max(texture(uTex, uv).rgb - 185.0/255.0, 0.0); }
+void main() {
+  o = vec4(0.25 * (b(vUV + uTexel*vec2(-1.0,-1.0)) + b(vUV + uTexel*vec2(1.0,-1.0))
+                 + b(vUV + uTexel*vec2(-1.0, 1.0)) + b(vUV + uTexel*vec2(1.0, 1.0))), 1.0);
+}`],
+  blur: [FS_VERT, `#version 300 es
+precision highp float; in vec2 vUV; uniform sampler2D uTex; uniform vec2 uDir; uniform float uSigma; out vec4 o;
+void main() {
+  int R = int(ceil(3.0 * uSigma));
+  vec3 sum = vec3(0.0); float wsum = 0.0;
+  for (int i = -20; i <= 20; i++) {
+    if (i < -R || i > R) continue;
+    float w = exp(-float(i * i) / (2.0 * uSigma * uSigma));
+    sum += w * texture(uTex, vUV + uDir * float(i)).rgb; wsum += w;
+  }
+  o = vec4(sum / wsum, 1.0);
+}`],
+  comp: [FS_VERT, `#version 300 es
+precision highp float; in vec2 vUV; uniform sampler2D uScene; uniform sampler2D uBloom; uniform float uFade; out vec4 o;
+float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+void main() {
+  vec3 c = texture(uScene, vUV).rgb + 0.50 * texture(uBloom, vUV).rgb;
+  c += (hash(gl_FragCoord.xy) - 0.5) / 255.0;
+  o = vec4(c * (1.0 - uFade), 1.0);
+}`],
+};
+
+function compile(type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('Shader error: ' + gl.getShaderInfoLog(s));
+  return s;
+}
+const programs = {};
+for (const [name, [vs, fs]] of Object.entries(SRC)) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vs)); gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error('Link error (' + name + '): ' + gl.getProgramInfoLog(p));
+  p.u = {};
+  programs[name] = p;
+}
+function U(prog, name) {
+  if (!(name in prog.u)) prog.u[name] = gl.getUniformLocation(prog, name);
+  return prog.u[name];
+}
+
+// --- scene upload ----------------------------------------------------------
+const scene = buildScene();
+function makeBuf(target, data, usage) {
+  const b = gl.createBuffer(); gl.bindBuffer(target, b); gl.bufferData(target, data, usage); return b;
+}
+for (const el of scene) {
+  const dyn = el.isPetal ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW;
+  el.bPos = makeBuf(gl.ARRAY_BUFFER, el.pos, dyn);
+  el.bNrm = makeBuf(gl.ARRAY_BUFFER, el.nrm, dyn);
+  el.bCol = makeBuf(gl.ARRAY_BUFFER, el.col, gl.STATIC_DRAW);
+  el.bUV = makeBuf(gl.ARRAY_BUFFER, el.uv, gl.STATIC_DRAW);
+  const setup = (vao, idx, attrs) => {
+    gl.bindVertexArray(vao);
+    for (const [loc, buf, size] of attrs) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+    }
+    const ib = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+    return vao;
+  };
+  el.vaoSurf = setup(gl.createVertexArray(), el.triIdx, [[0, el.bPos, 3], [1, el.bNrm, 3], [2, el.bCol, 3], [3, el.bUV, 2]]);
+  el.vaoWire = setup(gl.createVertexArray(), el.lineIdx, [[0, el.bPos, 3], [3, el.bUV, 2]]);
+}
+gl.bindVertexArray(null);
+const emptyVao = gl.createVertexArray();
+
+// dynamic point buffers (papillae, particles)
+const MAX_PAP = 2600, MAX_PART = 512;   // >= NAMB (ambient pollen) + MAX_WAVE (reveal glow)
+const papData = new Float32Array(MAX_PAP * 10), partData = new Float32Array(MAX_PART * 7);
+const bPap = makeBuf(gl.ARRAY_BUFFER, papData.byteLength, gl.DYNAMIC_DRAW);
+const bPart = makeBuf(gl.ARRAY_BUFFER, partData.byteLength, gl.DYNAMIC_DRAW);
+const vaoPap = gl.createVertexArray(), vaoPart = gl.createVertexArray();
+gl.bindVertexArray(vaoPap); gl.bindBuffer(gl.ARRAY_BUFFER, bPap);
+[[0,3,0],[1,1,12],[2,3,16],[3,3,28]].forEach(([l, s, off]) => { gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, s, gl.FLOAT, false, 40, off); });
+gl.bindVertexArray(vaoPart); gl.bindBuffer(gl.ARRAY_BUFFER, bPart);
+[[0,3,0],[1,3,12],[2,1,24]].forEach(([l, s, off]) => { gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, s, gl.FLOAT, false, 28, off); });
+gl.bindVertexArray(null);
+
+// --- render targets --------------------------------------------------------
+let W = 0, H = 0, T = null;
+function makeTex(w, h) {
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+}
+function makeFbo(tex) {
+  const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  return f;
+}
+function freeTargets() {
+  if (!T) return;
+  [T.msaaFbo, T.sceneFbo, T.bloomFboA, T.bloomFboB].forEach(f => gl.deleteFramebuffer(f));
+  [T.msaaColor, T.msaaDepth].forEach(r => gl.deleteRenderbuffer(r));
+  [T.sceneTex, T.bloomTexA, T.bloomTexB].forEach(t => gl.deleteTexture(t));
+}
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const cssH = stage.clientHeight;
+  stage.style.setProperty('--sw', stage.clientWidth + 'px');
+  const scale = Math.min(1, Math.max(0.4, cssH * dpr / REF_H));
+  const nw = Math.round(REF_W * scale), nh = Math.round(REF_H * scale);
+  if (nw === W && nh === H) return;
+  W = nw; H = nh;
+  glCanvas.width = hudCanvas.width = W; glCanvas.height = hudCanvas.height = H;
+  freeTargets();
+  const samples = Math.min(4, gl.getParameter(gl.MAX_SAMPLES));
+  T = {};
+  T.msaaFbo = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, T.msaaFbo);
+  T.msaaColor = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, T.msaaColor);
+  gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.RGBA8, W, H);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, T.msaaColor);
+  T.msaaDepth = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, T.msaaDepth);
+  gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, gl.DEPTH_COMPONENT24, W, H);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, T.msaaDepth);
+  T.sceneTex = makeTex(W, H); T.sceneFbo = makeFbo(T.sceneTex);
+  T.bw = Math.ceil(W / 4); T.bh = Math.ceil(H / 4);
+  T.bloomTexA = makeTex(T.bw, T.bh); T.bloomFboA = makeFbo(T.bloomTexA);
+  T.bloomTexB = makeTex(T.bw, T.bh); T.bloomFboB = makeFbo(T.bloomTexB);
+  T.scale = W / REF_W;
+  needsRender = true;
+}
+
+// ============================================================================
+// FRAME
+// ============================================================================
+let fadeAmt = 0;   // 0..1, scene fade-to-black just before the end page
+const MAX_WAVE = 260;
+const ambRng = makeRng(42);
+const NAMB = 200;
+const ambPos = [], ambPhase = [];
+for (let i = 0; i < NAMB; i++) {
+  ambPos.push([ambRng.uniform(-3.6, 3.6), ambRng.uniform(-5.0, 5.4), ambRng.uniform(-1.2, 1.2)]);
+  ambPhase.push(ambRng.uniform(0, 2*PI));
+}
+const mod = (a, n) => ((a % n) + n) % n;
+
+function updatePetal(el, b) {
+  if (el.lastB === b) return;
+  el.lastB = b;
+  const P = el.pos, Pf = el.Pfull, Pc = el.Pclosed, n = P.length;
+  if (b < 0.999) { const ib = 1 - b; for (let k = 0; k < n; k++) P[k] = Pc[k]*ib + Pf[k]*b; }
+  else P.set(Pf);
+  computeNormals(P, el.Nu, el.Nv, el.nrm, false);
+  gl.bindBuffer(gl.ARRAY_BUFFER, el.bPos); gl.bufferSubData(gl.ARRAY_BUFFER, 0, P);
+  gl.bindBuffer(gl.ARRAY_BUFFER, el.bNrm); gl.bufferSubData(gl.ARRAY_BUFFER, 0, el.nrm);
+}
+
+const active = [];
+function renderFrame(t) {
+  const p = Math.min(t, 13.0) / 13.0;           // act one: the original close-up camera move
+  const zo = smootherstep(11.0, 29.5, t);          // act two: pull back to reveal everything
+  const azimuth = -0.32 + 0.56*smootherstep(0.0, 0.78, p) + 0.22*Math.sin(Math.max(0, (p - 0.72)/0.28)*PI) - 0.24*zo;
+  const elevation = 0.06 + 0.10*smootherstep(0.10, 0.65, p) - 0.03*smootherstep(0.75, 1.0, p);
+  const cam = mul3(rotX(elevation), rotY(azimuth));
+  const camGL = new Float32Array(transpose3(cam));
+  const yT = 0.0 - 0.15*zo;
+  const target = [-0.02, yT, 0.08];
+  const camDist = 10.6 - 0.7*smootherstep(0.0, 10.0, t) + 0.5*zo;   // wide enough to show every flower and stem from the first frame
+  const globalWire = 1 - smootherstep(20.0, 23.0, t);
+
+  // --- per-element state + particles (CPU) ---
+  active.length = 0;
+  const wave = [];   // x,y,z, r,g,b, radius
+  const pushWave = (P, vi, rgb, rad) => { if (wave.length < MAX_WAVE) wave.push([P[vi*3], P[vi*3+1], P[vi*3+2], rgb[0], rgb[1], rgb[2], rad]); };
+  let nPap = 0;
+
+  for (const el of scene) {
+    if (t < el.wire_t0) continue;
+    const wProg = smootherstep(el.wire_t0, el.wire_t1, t);
+    const sProg = smootherstep(el.surf_t0, el.surf_t1, t);
+    if (el.isPetal) updatePetal(el, smootherstep(el.surf_t0, Math.min(DURATION, el.surf_t1 + 1.6), t));
+    active.push([el, wProg, sProg]);
+
+    const Nu = el.Nu, Nv = el.Nv;
+    if (sProg > 0.001) {
+      if (sProg > 0.03 && sProg < 0.98 && wave.length < MAX_WAVE) {
+        const lim = sProg*(1 + BAND);
+        let counter = 0;
+        for (let i = 0; i < Nu-1 && wave.length < MAX_WAVE; i++) for (let j = 0; j < Nv-1; j++) {
+          const d = lim - el.qEff[i*(Nv-1) + j];
+          if (d > 0 && d < 0.04) { if (counter++ % 7 === 0) pushWave(el.pos, i*Nv + j, [1.0, 225/255, 165/255], 2.4); if (wave.length >= MAX_WAVE) break; }
+        }
+      }
+      if (el.papillae) {
+        const N = el.nrm;
+        for (const pp of el.papillae) {
+          if (pp.effU > sProg*0.98 || nPap >= MAX_PAP) continue;
+          const k = pp.idx*3;
+          const nz = cam[6]*N[k] + cam[7]*N[k+1] + cam[8]*N[k+2];
+          if (Math.abs(nz) <= 0.14) continue;
+          const o = nPap*10;
+          papData[o] = el.pos[k]; papData[o+1] = el.pos[k+1]; papData[o+2] = el.pos[k+2];
+          papData[o+3] = pp.r;
+          papData.set(el.papCore, o+4); papData.set(el.papRim, o+7);
+          nPap++;
+        }
+      }
+    }
+    const wVis = globalWire*(1 - smootherstep(0.985, 1.0, sProg));   // per-pixel fade handled in the wire shader
+    if (wProg > 0.01 && wVis > 0.04) {
+      const maxU = Math.max(2, Math.round(wProg*Nu));
+      el.wMaxU = (maxU - 1)/(Nu - 1);
+      el.wCol = el.wireColor.map(c => c*(0.35 + 0.65*wVis)*0.58);
+      el.wOn = true;
+      if (wProg < 0.98) for (const j of el.vIdx) if (j % (el.strideV*2) === 0)
+        pushWave(el.pos, (maxU-1)*Nv + j, [1.0, 240/255, 190/255], 3.0);
+    } else el.wOn = false;
+  }
+
+  // ambient pollen
+  let nPart = 0;
+  for (let i = 0; i < NAMB; i++) {
+    const ap = ambPos[i], ph = ambPhase[i];
+    let y = ap[1] + 0.18*t + 0.08*Math.sin(t*1.5 + ph);
+    y = mod(y + 5.0, 10.4) - 5.0;
+    const x = ap[0] + 0.08*Math.cos(t*1.1 + ph);
+    const tw = Math.max(0, 0.4 + 0.6*Math.sin(t*2.8 + ph));
+    const wx = x - target[0], wy = y - target[1], wz = ap[2] - target[2];
+    const zc = camDist - (cam[6]*wx + cam[7]*wy + cam[8]*wz);
+    const rad = Math.max(1, Math.round((1.5 + 2.5*(i % 3))*(4.5/Math.max(2.5, zc))));
+    const o = nPart*7;
+    partData[o] = x; partData[o+1] = y; partData[o+2] = ap[2];
+    partData[o+3] = 235/255*tw; partData[o+4] = 175/255*tw; partData[o+5] = 95/255*tw; partData[o+6] = rad;
+    nPart++;
+  }
+  for (const w of wave) { partData.set(w, nPart*7); nPart++; }
+
+  // --- draw scene into the multisampled target ---
+  const setCam = prog => {
+    gl.uniformMatrix3fv(U(prog, 'uCam'), false, camGL);
+    gl.uniform3fv(U(prog, 'uTarget'), target);
+    gl.uniform1f(U(prog, 'uDist'), camDist);
+  };
+  gl.bindFramebuffer(gl.FRAMEBUFFER, T.msaaFbo);
+  gl.viewport(0, 0, W, H);
+  gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST); gl.depthMask(true);
+  gl.clearColor(0, 0, 0, 1); gl.clearDepth(1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+  gl.useProgram(programs.bg); gl.bindVertexArray(emptyVao); gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS);
+  let pr = programs.surf; gl.useProgram(pr); setCam(pr);
+  for (const [el, , sProg] of active) {
+    if (sProg <= 0.001) continue;
+    gl.uniform1f(U(pr, 'uSProg'), sProg); gl.uniform1f(U(pr, 'uSss'), el.sss);
+    gl.uniform1f(U(pr, 'uSpec'), el.spec); gl.uniform1f(U(pr, 'uShin'), el.shin);
+    gl.bindVertexArray(el.vaoSurf);
+    gl.drawElements(gl.TRIANGLES, el.triIdx.length, gl.UNSIGNED_SHORT, 0);
+  }
+
+  if (nPap > 0) {
+    pr = programs.pap; gl.useProgram(pr); setCam(pr); gl.uniform1f(U(pr, 'uScale'), T.scale);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+    gl.bindVertexArray(vaoPap); gl.bindBuffer(gl.ARRAY_BUFFER, bPap);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, papData, 0, nPap*10);
+    gl.drawArrays(gl.POINTS, 0, nPap);
+    gl.depthMask(true);
+  }
+
+  gl.disable(gl.DEPTH_TEST); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+  pr = programs.wire; gl.useProgram(pr); setCam(pr);
+  for (const [el, , sP] of active) {
+    if (!el.wOn) continue;
+    gl.uniform1f(U(pr, 'uSProg'), sP); gl.uniform1f(U(pr, 'uWMax'), el.wMaxU); gl.uniform3fv(U(pr, 'uColor'), el.wCol);
+    gl.bindVertexArray(el.vaoWire);
+    gl.drawElements(gl.LINES, el.lineIdx.length, gl.UNSIGNED_SHORT, 0);
+  }
+
+  pr = programs.part; gl.useProgram(pr); setCam(pr); gl.uniform1f(U(pr, 'uScale'), T.scale);
+  gl.bindVertexArray(vaoPart); gl.bindBuffer(gl.ARRAY_BUFFER, bPart);
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, partData, 0, nPart*7);
+  gl.drawArrays(gl.POINTS, 0, nPart);
+  gl.disable(gl.BLEND);
+
+  // --- resolve MSAA, bloom, composite ---
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, T.msaaFbo); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, T.sceneFbo);
+  gl.blitFramebuffer(0, 0, W, H, 0, 0, W, H, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+
+  gl.bindVertexArray(emptyVao);
+  const bindTex = (unit, tex) => { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex); };
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, T.bloomFboA); gl.viewport(0, 0, T.bw, T.bh);
+  pr = programs.bright; gl.useProgram(pr); bindTex(0, T.sceneTex);
+  gl.uniform1i(U(pr, 'uTex'), 0); gl.uniform2f(U(pr, 'uTexel'), 1/W, 1/H);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  const sigma = 18*(W/REF_W)/4;
+  pr = programs.blur; gl.useProgram(pr); gl.uniform1i(U(pr, 'uTex'), 0); gl.uniform1f(U(pr, 'uSigma'), sigma);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, T.bloomFboB); bindTex(0, T.bloomTexA);
+  gl.uniform2f(U(pr, 'uDir'), 1/T.bw, 0); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, T.bloomFboA); bindTex(0, T.bloomTexB);
+  gl.uniform2f(U(pr, 'uDir'), 0, 1/T.bh); gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H);
+  pr = programs.comp; gl.useProgram(pr);
+  bindTex(0, T.sceneTex); bindTex(1, T.bloomTexA);
+  gl.uniform1i(U(pr, 'uScene'), 0); gl.uniform1i(U(pr, 'uBloom'), 1); gl.uniform1f(U(pr, 'uFade'), fadeAmt);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+  drawHud(t);
+}
+
+// ============================================================================
+// HUD OVERLAY (2D canvas)
+// ============================================================================
+const FONT = '"Segoe UI", "Helvetica Neue", Arial, sans-serif';
+
+// ----------------------------------------------------------------------------
+// YOUR TEXT GOES HERE
+// Fill in the `text` of any line below (leave it '' to show nothing), or add
+// more lines. Coordinates are on the 1080 x 1920 reference canvas.
+//   x, y   : left edge / baseline of the line
+//   capH   : capital-letter height in px (the font size is derived from this)
+//   color  : any CSS colour
+//   start  : seconds after the animation starts before the first letter appears
+// Every letter fades in one after another, starting from the first frame.
+// ----------------------------------------------------------------------------
+const CUSTOM_TEXT = [
+  { text: '', x: 68, y: 118,            capH: 17, color: 'rgb(235,225,215)', start: 0.0 },  // headline
+  { text: '', x: 68, y: 152,            capH: 10, color: 'rgb(165,150,135)', start: 0.6 },  // sub-line
+  { text: '', x: 68, y: REF_H - 135,    capH: 11, color: 'rgb(235,195,175)', start: 1.2 },  // bottom line 1
+  { text: '', x: 68, y: REF_H - 135 + 28, capH: 9, color: 'rgb(165,150,135)', start: 1.8 }, // bottom line 2
+];
+const LETTER_DELAY = 0.06;   // seconds between one letter starting to fade and the next
+const LETTER_FADE  = 0.45;   // seconds each letter takes to fade fully in
+const TEXT_ALPHA   = 0.85;   // overall text opacity (same as the original)
+
+function drawHud(t) {
+  hud.setTransform(1, 0, 0, 1, 0, 0);
+  hud.clearRect(0, 0, W, H);
+  hud.setTransform(W/REF_W, 0, 0, W/REF_W, 0, 0);
+  hud.textBaseline = 'alphabetic';
+  for (const line of CUSTOM_TEXT) {
+    const str = line.text;
+    if (!str) continue;
+    hud.font = (line.capH/0.716) + 'px ' + FONT;
+    hud.fillStyle = line.color;
+    for (let i = 0; i < str.length; i++) {
+      const a = smoothstep(0, 1, (t - (line.start || 0) - i*LETTER_DELAY)/LETTER_FADE);
+      if (a <= 0.001) break;                       // later letters haven't started yet
+      hud.globalAlpha = a*TEXT_ALPHA;
+      // measure the prefix so letters keep the font's natural spacing
+      hud.fillText(str[i], line.x + hud.measureText(str.slice(0, i)).width, line.y);
+    }
+  }
+  hud.globalAlpha = 1;
+}
+
+// ============================================================================
+// PLAYBACK + CONTROLS
+// ============================================================================
+const intro = document.getElementById('intro'), hello = document.getElementById('hello');
+const goBtn = document.getElementById('go');
+let playing = false, clock = 0, last = performance.now(), needsRender = true;
+
+// The animation waits (frozen on its first frame, dimmed behind the welcome screen)
+// until the button is pressed. Opening the page with #t=5 skips the welcome screen
+// and shows that moment instead, which is handy for testing.
+const params = new URLSearchParams(location.hash.slice(1));
+if (params.has('t')) {
+  clock = Math.max(0, Math.min(DURATION, parseFloat(params.get('t')) || 0));
+  intro.classList.add('gone');
+}
+
+// ---- welcome / ending messages: letters fade in one after another ---------------
+const WELCOME_TEXT   = "hope you like this XD";
+const WELCOME_BUTTON = 'click me to start';
+const ENDING_TEXT    = 'LIKED IT? WANNA WATCH AGAIN?';
+const ENDING_BUTTON  = 'yes please';
+const LETTER_DELAY_WELCOME = 0.07;   // seconds between letters
+function buildScreen(text, label) {
+  let letterNo = 0;
+  hello.textContent = '';
+  hello.setAttribute('aria-label', text);
+  goBtn.textContent = label;
+  text.split(' ').forEach((word, wi, words) => {
+    const w = document.createElement('span'); w.className = 'w';
+    for (const ch of word) {
+      const c = document.createElement('span'); c.className = 'c'; c.textContent = ch;
+      c.style.animationDelay = (0.4 + letterNo++ * LETTER_DELAY_WELCOME).toFixed(2) + 's';
+      w.appendChild(c);
+    }
+    hello.appendChild(w);
+    if (wi < words.length - 1) { hello.appendChild(document.createTextNode(' ')); letterNo++; }
+  });
+  // the button appears once the last letter is in (re-set the style so its fade-in replays)
+  goBtn.style.animation = 'none'; goBtn.style.opacity = '';
+  void goBtn.offsetWidth;
+  goBtn.style.animation = '';
+  goBtn.style.animationDelay = (0.4 + letterNo * LETTER_DELAY_WELCOME + 0.5).toFixed(2) + 's';
+  goBtn.disabled = false;
+}
+buildScreen(WELCOME_TEXT, WELCOME_BUTTON);
+
+// ---- when the animation ends: dim the finished scene and show the ending message --
+function showEnding() {
+  playing = false;
+  hello.textContent = '';
+  goBtn.disabled = true; goBtn.style.animation = 'none'; goBtn.style.opacity = '0';
+  intro.classList.remove('gone');
+  intro.classList.add('leaving');                // start fully transparent...
+  void intro.offsetWidth;
+  intro.classList.remove('leaving');             // ...then fade the dimming in over the final frame
+  setTimeout(() => buildScreen(ENDING_TEXT, ENDING_BUTTON), 700);
+}
+
+// ---- start: fade the welcome screen out and begin the animation -----------------
+function start() {
+  if (playing || intro.classList.contains('leaving')) return;
+  goBtn.disabled = true;
+  intro.classList.add('leaving');
+  setTimeout(() => intro.classList.add('gone'), 1100);   // after the 1s CSS fade
+  clock = 0; fadeAmt = 0; last = performance.now(); playing = true;
+}
+goBtn.addEventListener('click', start);
+window.addEventListener('resize', resize);
+
+function frame(now) {
+  const dt = Math.min(0.1, (now - last)/1000); last = now;
+  if (playing) {
+    clock += dt;
+    fadeAmt = smootherstep(DURATION + HOLD - FADE, DURATION + HOLD, clock);
+    if (clock > DURATION + HOLD) { clock = DURATION; fadeAmt = 1; showEnding(); }
+    needsRender = true;
+  }
+  if (needsRender) {
+    const t = Math.min(clock, DURATION);
+    renderFrame(t);
+    needsRender = false;
+  }
+  requestAnimationFrame(frame);
+}
+
+resize();
+requestAnimationFrame(frame);
+window.__lily = { ready: true, setTime: v => { clock = v; needsRender = true; } };
+})();
+</script>
+</body>
+</html>
